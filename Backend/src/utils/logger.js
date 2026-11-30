@@ -58,26 +58,35 @@ const formatConsole = winston.format.combine(
   )
 );
 
+// On Vercel's read-only filesystem, only log to Console
+const isVercel = Boolean(process.env.VERCEL);
+
 // Create the winston logger instance
 const logger = winston.createLogger({
   level: process.env.NODE_ENV === 'development' ? 'debug' : 'info',
   levels: customLevels.levels,
   format: formatFile,
-  transports: [
-    // Write all errors to error.log
-    new winston.transports.File({ 
-      filename: path.join(LOG_DIR, 'error.log'), 
-      level: 'error' 
-    }),
-    // Write all logs to combined.log
-    new winston.transports.File({ 
-      filename: path.join(LOG_DIR, 'combined.log') 
-    }),
-  ],
+  transports: isVercel
+    ? [
+      new winston.transports.Console({
+        format: formatConsole,
+      }),
+    ]
+    : [
+      // Write all errors to error.log
+      new winston.transports.File({
+        filename: path.join(LOG_DIR, 'error.log'),
+        level: 'error',
+      }),
+      // Write all logs to combined.log
+      new winston.transports.File({
+        filename: path.join(LOG_DIR, 'combined.log'),
+      }),
+    ],
 });
 
-// Always write to console in development
-if (process.env.NODE_ENV !== 'production') {
+// Always write to console in development (when not already added for Vercel)
+if (!isVercel && process.env.NODE_ENV !== 'production') {
   logger.add(new winston.transports.Console({
     format: formatConsole,
   }));
