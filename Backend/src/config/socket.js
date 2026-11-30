@@ -1,6 +1,4 @@
 import { Server } from 'socket.io';
-import { createAdapter } from '@socket.io/redis-adapter';
-import IORedis from 'ioredis';
 import tokenService from '../modules/auth/token.service.js';
 import authRepository from '../modules/auth/auth.repository.js';
 import boardRepository from '../modules/board/board.repository.js';
@@ -9,24 +7,20 @@ import { getWorkspaceRole, isWorkspaceViewer, canViewBoard } from '../modules/bo
 import logger from '../utils/logger.js';
 
 let io;
+// In-memory board presence: boardId -> Map<socketId, userPresence>
+const boardPresenceMap = new Map();
 
 /**
- * Initializes the Socket.io server with a Redis Pub/Sub adapter.
+ * Initializes the Socket.io server with the default in-memory adapter.
  * Handles user authentication via cookie/Authorization headers and tracks presence.
  */
 export function initSocket(server) {
-  const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-  const pubClient = new IORedis(redisUrl, { maxRetriesPerRequest: null, enableReadyCheck: false });
-  const subClient = pubClient.duplicate();
-
   io = new Server(server, {
     cors: {
       origin: process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : 'http://localhost:5173',
       credentials: true,
     },
   });
-
-  io.adapter(createAdapter(pubClient, subClient));
 
   // Middleware to authenticate WebSocket connection
   io.use(async (socket, next) => {
@@ -59,7 +53,7 @@ export function initSocket(server) {
 
       // Verify the Access Token
       const decoded = tokenService.verifyToken(token, process.env.JWT_ACCESS_SECRET);
-      
+
       // Ensure user exists and is active
       const user = await authRepository.findUserById(decoded.sub);
       if (!user || !user.isActive) {
@@ -140,19 +134,20 @@ export function initSocket(server) {
         socket.join(`board:${boardId}`);
         logger.info(`User ${socket.user.name} joined board room: board:${boardId}`);
 
-        const presenceKey = `presence:board:${boardId}`;
-        const userPresence = JSON.stringify({
+        const userPresence = {
           userId: socket.user._id,
           name: socket.user.name,
           avatarUrl: socket.user.avatarUrl,
-        });
+        };
 
-        // Add user to the Redis presence hash
-        await pubClient.hset(presenceKey, socket.id, userPresence);
-        await pubClient.expire(presenceKey, 3600); // 1-hour heartbeat fallback TTL
+        // Add user to the in-memory presence map
+        if (!boardPresenceMap.has(boardId)) {
+          boardPresenceMap.set(boardId, new Map());
+        }
+        boardPresenceMap.get(boardId).set(socket.id, userPresence);
 
         // Emit updated board presence
-        const members = await getBoardPresence(boardId, pubClient);
+        const members = getBoardPresence(boardId);
         io.to(`board:${boardId}`).emit('board:presence', { boardId, members });
       } catch (err) {
         logger.error(`Error joining board room: ${err.message}`);
@@ -166,10 +161,13 @@ export function initSocket(server) {
         socket.leave(`board:${boardId}`);
         logger.info(`User ${socket.user.name} left board room: board:${boardId}`);
 
-        const presenceKey = `presence:board:${boardId}`;
-        await pubClient.hdel(presenceKey, socket.id);
+        const boardMap = boardPresenceMap.get(boardId);
+        if (boardMap) {
+          boardMap.delete(socket.id);
+          if (boardMap.size === 0) boardPresenceMap.delete(boardId);
+        }
 
-        const members = await getBoardPresence(boardId, pubClient);
+        const members = getBoardPresence(boardId);
         io.to(`board:${boardId}`).emit('board:presence', { boardId, members });
       } catch (err) {
         logger.error(`Error leaving board room: ${err.message}`);
@@ -185,10 +183,13 @@ export function initSocket(server) {
       for (const room of rooms) {
         if (room.startsWith('board:')) {
           const boardId = room.split(':')[1];
-          const presenceKey = `presence:board:${boardId}`;
           try {
-            await pubClient.hdel(presenceKey, socket.id);
-            const members = await getBoardPresence(boardId, pubClient);
+            const boardMap = boardPresenceMap.get(boardId);
+            if (boardMap) {
+              boardMap.delete(socket.id);
+              if (boardMap.size === 0) boardPresenceMap.delete(boardId);
+            }
+            const members = getBoardPresence(boardId);
             io.to(`board:${boardId}`).emit('board:presence', { boardId, members });
           } catch (err) {
             logger.error(`Error cleaning up presence on disconnect: ${err.message}`);
@@ -206,26 +207,16 @@ export function initSocket(server) {
 }
 
 /**
- * Helper to fetch all users currently active on a board from Redis (deduplicated by userId).
+ * Helper to fetch all users currently active on a board (deduplicated by userId).
  */
-async function getBoardPresence(boardId, redisClient) {
-  try {
-    const presenceKey = `presence:board:${boardId}`;
-    const membersRaw = await redisClient.hvals(presenceKey);
-    const uniqueMembers = {};
-    for (const raw of membersRaw) {
-      try {
-        const parsed = JSON.parse(raw);
-        uniqueMembers[parsed.userId] = parsed;
-      } catch (err) {
-        // ignore malformed JSON
-      }
-    }
-    return Object.values(uniqueMembers);
-  } catch (err) {
-    logger.error(`Failed to retrieve board presence for ${boardId}`, err);
-    return [];
+function getBoardPresence(boardId) {
+  const boardMap = boardPresenceMap.get(boardId);
+  if (!boardMap) return [];
+  const uniqueMembers = {};
+  for (const member of boardMap.values()) {
+    uniqueMembers[member.userId] = member;
   }
+  return Object.values(uniqueMembers);
 }
 
 /**

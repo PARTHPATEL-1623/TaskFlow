@@ -1,21 +1,31 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { Resend } from 'resend';
+import nodemailer from 'nodemailer';
 import logger from '../../utils/logger.js';
 import { renderTemplate } from './email.utils.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Initialize Resend
-const resendApiKey = process.env.RESEND_API_KEY || '';
-const resend = new Resend(resendApiKey);
+// Initialize Nodemailer SMTP transporter (defaults to Gmail SMTP)
+const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
+const smtpPort = Number(process.env.SMTP_PORT || 587);
+const smtpSecure = process.env.SMTP_SECURE === 'true' || smtpPort === 465;
+const smtpUser = process.env.SMTP_USER || '';
+const smtpPass = process.env.SMTP_PASS || '';
 
-if (resendApiKey) {
-  logger.info('Resend Email Service configured and ready');
+const transporter = nodemailer.createTransport({
+  host: smtpHost,
+  port: smtpPort,
+  secure: smtpSecure,
+  auth: smtpUser && smtpPass ? { user: smtpUser, pass: smtpPass } : undefined,
+});
+
+if (smtpUser && smtpPass) {
+  logger.info(`SMTP Email Service configured and ready (${smtpHost}:${smtpPort})`);
 } else {
-  logger.warn('Resend API Key is missing (RESEND_API_KEY). Emails will fail to send.');
+  logger.warn('SMTP credentials are missing (SMTP_USER / SMTP_PASS). Emails will fail to send.');
 }
 
 /**
@@ -44,7 +54,7 @@ export async function sendEmail({ to, subject, templateName, variables }) {
     }
 
     const mailOptions = {
-      from: process.env.EMAIL_FROM_ADDRESS || 'onboarding@resend.dev',
+      from: process.env.EMAIL_FROM_ADDRESS || smtpUser || 'noreply@taskflow.app',
       to,
       subject,
       html: htmlContent,
@@ -52,19 +62,15 @@ export async function sendEmail({ to, subject, templateName, variables }) {
         {
           filename: 'logo.png',
           path: logoPath,
-          contentId: 'taskflow-logo',
+          cid: 'taskflow-logo',
         }
       ] : [],
     };
 
-    const { data, error } = await resend.emails.send(mailOptions);
+    const info = await transporter.sendMail(mailOptions);
 
-    if (error) {
-      throw new Error(`Resend API Error: ${error.message} (status: ${error.statusCode})`);
-    }
-
-    logger.info(`Email sent successfully. id=${data.id} to=${to} template=${templateName}`);
-    return data;
+    logger.info(`Email sent successfully. messageId=${info.messageId} to=${to} template=${templateName}`);
+    return info;
   } catch (error) {
     logger.error(`Error sending email to=${to} template=${templateName}: ${error.message}`, {
       stack: error.stack,
