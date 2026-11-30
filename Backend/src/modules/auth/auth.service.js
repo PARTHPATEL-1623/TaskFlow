@@ -4,8 +4,28 @@ import tokenService from './token.service.js';
 import { hashPassword, verifyPassword } from '../../utils/password.js';
 import { BadRequestError, UnauthorizedError, NotFoundError } from '../../utils/errors.js';
 import logger from '../../utils/logger.js';
-import redisClient from '../../config/redis.js';
 import { enqueueEmail } from '../email/email.queue.js';
+
+const OTP_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const otpStore = new Map();
+
+function setOtp(email, otp) {
+  otpStore.set(email, { otp, expiresAt: Date.now() + OTP_TTL_MS });
+}
+
+function getOtp(email) {
+  const entry = otpStore.get(email);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    otpStore.delete(email);
+    return null;
+  }
+  return entry.otp;
+}
+
+function deleteOtp(email) {
+  otpStore.delete(email);
+}
 
 class AuthService {
   /**
@@ -31,7 +51,7 @@ class AuthService {
     // Generate 6-digit OTP code
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
     // Cache the OTP code in Redis for 15 minutes (900 seconds)
-    await redisClient.set(`otp:${email}`, otp, 'EX', 900);
+    setOtp(email, otp);
 
     // Enqueue sending OTP email via background queue
     await enqueueEmail('sendOtp', {
@@ -81,7 +101,7 @@ class AuthService {
       logger.info(`Login attempted for unverified user: ${email}. Re-sending OTP.`, { userId: user._id });
 
       const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      await redisClient.set(`otp:${email}`, otp, 'EX', 900);
+      setOtp(email, otp);
       await enqueueEmail('sendOtp', {
         toEmail: user.email,
         otp,
@@ -144,8 +164,8 @@ class AuthService {
       throw new BadRequestError('Email is already verified');
     }
 
-    // Retrieve cached OTP code from Redis
-    const cachedOtp = await redisClient.get(`otp:${email}`);
+    // Retrieve cached OTP code
+    const cachedOtp = getOtp(email);
     if (!cachedOtp) {
       throw new BadRequestError('Verification code has expired or was not requested');
     }
@@ -158,7 +178,7 @@ class AuthService {
     // Mark user as verified and clear the cached OTP
     user.isVerified = true;
     await user.save();
-    await redisClient.del(`otp:${email}`);
+    deleteOtp(email);
 
     logger.info(`User email verified successfully: ${email}`, { userId: user._id });
 
@@ -190,7 +210,7 @@ class AuthService {
     }
 
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    await redisClient.set(`otp:${email}`, otp, 'EX', 900);
+    setOtp(email, otp);
     await enqueueEmail('sendOtp', {
       toEmail: user.email,
       otp,
@@ -243,7 +263,7 @@ class AuthService {
     await user.save();
 
     logger.info(`Password updated successfully for user ${user.email}`, { userId: user._id });
-    
+
     // Revoke all refresh tokens for security
     await authRepository.revokeAllUserTokens(user._id);
   }
@@ -280,7 +300,7 @@ class AuthService {
    */
   async resetPassword(token, newPassword) {
     const hashedToken = crypto.createHash('sha256').update(token).digest('hex');
-    
+
     const user = await authRepository.findUserByResetToken(hashedToken);
     if (!user) {
       throw new BadRequestError('Password reset token is invalid or has expired');
